@@ -1,0 +1,33 @@
+@model App.Models.Calendars.CancelEventViewModel
+@{
+    ViewData["Title"] = "予定取消";
+}
+
+<h1>予定取消</h1>
+<p>次の予定を取り消します。取消後も予定の内容は一覧から確認できます。</p>
+
+<dl class="row">
+    <dt class="col-sm-3">件名</dt><dd class="col-sm-9">@Model.Title</dd>
+    <dt class="col-sm-3">利用者</dt><dd class="col-sm-9">@Model.UserName</dd>
+    <dt class="col-sm-3">カレンダー</dt><dd class="col-sm-9">@Model.CalendarName</dd>
+    <dt class="col-sm-3">開始日時</dt><dd class="col-sm-9">@Model.StartsAt.ToString("yyyy/MM/dd HH:mm")</dd>
+    <dt class="col-sm-3">終了日時</dt><dd class="col-sm-9">@Model.EndsAt.ToString("yyyy/MM/dd HH:mm")</dd>
+    <dt class="col-sm-3">タイムゾーン</dt><dd class="col-sm-9">@Model.TimeZoneId</dd>
+</dl>
+
+@if (Model.IsCancelled) {
+    <div class="alert alert-info" role="status">この予定は既に取消済みです。</div>
+}
+@if (Model.HasConcurrencyConflict) {
+    <p><a asp-action="CancelEvent" asp-route-id="@Model.Id">最新の内容を開き直す</a></p>
+}
+
+<form asp-action="CancelEvent" asp-route-id="@Model.Id" method="post">
+    <div asp-validation-summary="ModelOnly" class="text-danger" role="alert"></div>
+    <input asp-for="DataVersion" type="hidden" />
+    <span asp-validation-for="DataVersion" class="text-danger" role="alert"></span>
+    <div class="d-flex gap-2">
+        <button type="submit" class="btn btn-danger" disabled="@(Model.IsCancelled || Model.HasConcurrencyConflict)">予定を取り消す</button>
+        <a asp-action="Events" class="btn btn-outline-secondary">一覧に戻る</a>
+    </div>
+</form>

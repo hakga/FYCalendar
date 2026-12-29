@@ -10,13 +10,183 @@ namespace App.Domain.Services;
 public sealed class OneTimeEventService(AppDbContext context, TimeProvider timeProvider) {
     public async Task<OneTimeEventRegistrationResult> RegisterAsync(
         OneTimeEventRequest request, bool confirmOverlap = false, CancellationToken cancellationToken = default) {
+        await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var values = await ResolveRequestAsync(request, cancellationToken);
+        var conflicts = await FindConflictsAsync(values.Calendar.UserId, values.StartsAt, values.EndsAt, values.Zone, 0, cancellationToken);
+        if (conflicts.Count > 0 && !confirmOverlap) return new OneTimeEventRegistrationResult(null, conflicts);
+
+        var now = timeProvider.GetUtcNow().ToUniversalTime();
+        var entry = new Event {
+            UserCalendarId = values.Calendar.Id, Title = values.Title, Description = values.Description,
+            EventType = "appointment", Priority = 50, ConflictBehavior = "warning", Status = "active", DataVersion = 1
+        };
+        var schedule = new EventSchedule {
+            Event = entry, StartsAt = values.StartsAt, EndsAt = values.EndsAt,
+            TimeZoneId = values.Calendar.TimeZoneId, IsAllDay = false, DefinitionVersion = 1
+        };
+        entry.EventSchedule = schedule;
+        ReflectSchedule(schedule, now);
+        RefreshOccurrence(schedule, request.StartsAtLocal, now);
+        context.Events.Add(entry);
+        await context.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return new OneTimeEventRegistrationResult(entry.Id, conflicts);
+    }
+
+    public async Task<OneTimeEventRegistrationResult> UpdateAsync(
+        long eventId, long expectedVersion, OneTimeEventRequest request, bool confirmOverlap = false,
+        CancellationToken cancellationToken = default) {
+        await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var schedule = await LoadForChangeAsync(eventId, cancellationToken);
+        RequireCurrentVersion(schedule.Event, expectedVersion);
+        var values = await ResolveRequestAsync(request, cancellationToken);
+        var ownerId = await context.UserCalendars.AsNoTracking()
+            .Where(calendar => calendar.Id == schedule.Event.UserCalendarId)
+            .Select(calendar => calendar.UserId).SingleAsync(cancellationToken);
+        if (values.Calendar.UserId != ownerId) {
+            throw new EventValidationException(nameof(request.UserCalendarId), "同じ利用者の個人カレンダーを選択してください。");
+        }
+        var conflicts = await FindConflictsAsync(ownerId, values.StartsAt, values.EndsAt, values.Zone, eventId, cancellationToken);
+        if (conflicts.Count > 0 && !confirmOverlap) return new OneTimeEventRegistrationResult(null, conflicts);
+
+        AttachForChange(schedule);
+        var now = timeProvider.GetUtcNow().ToUniversalTime();
+        schedule.Event.UserCalendarId = values.Calendar.Id;
+        schedule.Event.Title = values.Title;
+        schedule.Event.Description = values.Description;
+        schedule.Event.DataVersion++;
+        schedule.Event.UpdatedAt = now;
+        schedule.StartsAt = values.StartsAt;
+        schedule.EndsAt = values.EndsAt;
+        schedule.TimeZoneId = values.Calendar.TimeZoneId;
+        schedule.DefinitionVersion++;
+        ReflectSchedule(schedule, now);
+        RefreshOccurrence(schedule, request.StartsAtLocal, now);
+        await SaveChangeAsync(eventId, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return new OneTimeEventRegistrationResult(eventId, conflicts);
+    }
+
+    public async Task<bool> CancelAsync(long eventId, long expectedVersion, CancellationToken cancellationToken = default) {
+        await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+        var schedule = await LoadForChangeAsync(eventId, cancellationToken);
+        if (schedule.Event.Status == "cancelled") return false;
+        RequireCurrentVersion(schedule.Event, expectedVersion);
+        AttachForChange(schedule);
+        var now = timeProvider.GetUtcNow().ToUniversalTime();
+        schedule.Event.Status = "cancelled";
+        schedule.Event.DataVersion++;
+        schedule.Event.UpdatedAt = now;
+        schedule.DefinitionVersion++;
+        ReflectSchedule(schedule, now);
+        foreach (var occurrence in schedule.EventOccurrences) {
+            occurrence.OccurrenceStatus = "cancelled";
+            ReflectOccurrence(occurrence, schedule.DefinitionVersion, now);
+        }
+        await SaveChangeAsync(eventId, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    public async Task<IReadOnlyList<EventSchedule>> GetAllAsync(CancellationToken cancellationToken = default) =>
+        await PersonalSingles().Include(schedule => schedule.Event).ThenInclude(entry => entry.UserCalendar!).ThenInclude(calendar => calendar.User)
+            .OrderByDescending(schedule => schedule.EventId).ToListAsync(cancellationToken);
+
+    public Task<EventSchedule?> FindAsync(long eventId, CancellationToken cancellationToken = default) =>
+        PersonalSingles().Include(schedule => schedule.Event).ThenInclude(entry => entry.UserCalendar!).ThenInclude(calendar => calendar.User)
+            .SingleOrDefaultAsync(schedule => schedule.EventId == eventId, cancellationToken);
+
+    private IQueryable<EventSchedule> PersonalSingles() => context.EventSchedules.AsNoTracking()
+        .Where(schedule => schedule.RecurrenceRuleId == null && !schedule.IsAllDay && schedule.Event.UserCalendarId != null);
+
+    private async Task<EventSchedule> LoadForChangeAsync(long eventId, CancellationToken cancellationToken) =>
+        await PersonalSingles().Include(schedule => schedule.Event).Include(schedule => schedule.EventOccurrences)
+            .SingleOrDefaultAsync(schedule => schedule.EventId == eventId, cancellationToken)
+            ?? throw new EventNotFoundException(eventId);
+
+    private static void RequireCurrentVersion(Event entry, long expectedVersion) {
+        if (expectedVersion < 1 || entry.DataVersion != expectedVersion || entry.Status != "active") {
+            throw new EventConcurrencyException();
+        }
+    }
+
+    private void AttachForChange(EventSchedule schedule) {
+        // 同じDbContextで登録直後に変更する場合も、DBから取得した最新の値を使う。
+        DetachEvent(schedule.EventId);
+        context.Attach(schedule);
+    }
+
+    private void DetachEvent(long eventId) {
+        foreach (var tracked in context.ChangeTracker.Entries().Where(tracked =>
+            tracked.Entity is Event entry && entry.Id == eventId ||
+            tracked.Entity is EventSchedule schedule && schedule.EventId == eventId ||
+            tracked.Entity is EventOccurrence occurrence && occurrence.EventId == eventId).ToList()) {
+            tracked.State = EntityState.Detached;
+        }
+    }
+
+    private async Task SaveChangeAsync(long eventId, CancellationToken cancellationToken) {
+        try {
+            await context.SaveChangesAsync(cancellationToken);
+        } catch (DbUpdateConcurrencyException) {
+            DetachEvent(eventId);
+            throw new EventConcurrencyException();
+        } catch {
+            DetachEvent(eventId);
+            throw;
+        }
+    }
+
+    private static void ReflectSchedule(EventSchedule schedule, DateTimeOffset now) {
+        var from = new DateTimeOffset(now.Ticks - now.Ticks % TimeSpan.TicksPerMinute, TimeSpan.Zero);
+        schedule.GenerationStatus = "reflected";
+        schedule.GeneratedVersion = schedule.DefinitionVersion;
+        schedule.GeneratedFrom = from;
+        schedule.GeneratedUntil = from.AddYears(1);
+        schedule.GeneratedAt = now;
+        schedule.LastGenerationError = null;
+        schedule.UpdatedAt = now;
+    }
+
+    private void RefreshOccurrence(EventSchedule schedule, DateTime startsAtLocal, DateTimeOffset now) {
+        var current = schedule.EventOccurrences.SingleOrDefault(item => item.OccurrenceKey == "single");
+        var inRange = schedule.StartsAt < schedule.GeneratedUntil && schedule.EndsAt > schedule.GeneratedFrom;
+        foreach (var old in schedule.EventOccurrences.Where(item => !inRange || item != current).ToList()) {
+            context.EventOccurrences.Remove(old);
+            schedule.EventOccurrences.Remove(old);
+        }
+        if (!inRange) return;
+        if (current is null) {
+            current = new EventOccurrence { Event = schedule.Event, EventSchedule = schedule, OccurrenceKey = "single" };
+            schedule.EventOccurrences.Add(current);
+        }
+        current.StartsAt = schedule.StartsAt;
+        current.EndsAt = schedule.EndsAt;
+        current.OccurrenceDate = DateOnly.FromDateTime(startsAtLocal);
+        current.OccurrenceStatus = "generated";
+        ReflectOccurrence(current, schedule.DefinitionVersion, now);
+    }
+
+    private static void ReflectOccurrence(EventOccurrence occurrence, long version, DateTimeOffset now) {
+        occurrence.GenerationSource = "immediate";
+        occurrence.ReflectionStatus = "reflected";
+        occurrence.ReflectedAt = now;
+        occurrence.SourceVersion = version;
+        occurrence.ReflectedVersion = version;
+        occurrence.LastErrorCode = null;
+        occurrence.LastErrorMessage = null;
+        occurrence.UpdatedAt = now;
+    }
+
+    private sealed record ResolvedEvent(UserCalendar Calendar, string Title, string? Description,
+        TimeZoneInfo Zone, DateTimeOffset StartsAt, DateTimeOffset EndsAt);
+
+    private async Task<ResolvedEvent> ResolveRequestAsync(OneTimeEventRequest request, CancellationToken cancellationToken) {
         var title = request.Title?.Trim();
         if (string.IsNullOrEmpty(title) || title.Length > 300) {
             throw new EventValidationException(nameof(request.Title), "件名を入力し、300文字以内で指定してください。");
         }
 
-        // 重複チェックと登録を同じトランザクションで扱う。
-        await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
         var calendar = await context.UserCalendars.AsNoTracking()
             .SingleOrDefaultAsync(item => item.Id == request.UserCalendarId, cancellationToken);
         if (calendar is null || !calendar.IsActive || calendar.CalendarType != "schedule") {
@@ -45,80 +215,21 @@ public sealed class OneTimeEventService(AppDbContext context, TimeProvider timeP
             throw new EventValidationException(nameof(request.EndsAtLocal), "終了日時は開始日時より後にしてください。");
         }
 
-        var conflicts = await FindConflictsAsync(calendar.UserId, startsAt, endsAt, zone, cancellationToken);
-        if (conflicts.Count > 0 && !confirmOverlap) {
-            return new OneTimeEventRegistrationResult(null, conflicts);
-        }
-
-        var now = timeProvider.GetUtcNow().ToUniversalTime();
-        var generatedFrom = new DateTimeOffset(now.Ticks - now.Ticks % TimeSpan.TicksPerMinute, TimeSpan.Zero);
-        var generatedUntil = generatedFrom.AddYears(1);
-        var entry = new Event {
-            UserCalendarId = calendar.Id,
-            Title = title,
-            Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim(),
-            EventType = "appointment",
-            Priority = 50,
-            ConflictBehavior = "warning",
-            Status = "active",
-            DataVersion = 1
-        };
-        var schedule = new EventSchedule {
-            Event = entry,
-            StartsAt = startsAt,
-            EndsAt = endsAt,
-            TimeZoneId = calendar.TimeZoneId,
-            IsAllDay = false,
-            DefinitionVersion = 1,
-            GenerationStatus = "reflected",
-            GeneratedVersion = 1,
-            GeneratedFrom = generatedFrom,
-            GeneratedUntil = generatedUntil,
-            GeneratedAt = now
-        };
-        entry.EventSchedule = schedule;
-
-        // 生成範囲は半開区間。範囲と重なる予定は、元の開始・終了を保って1件生成する。
-        if (startsAt < generatedUntil && endsAt > generatedFrom) {
-            schedule.EventOccurrences.Add(new EventOccurrence {
-                Event = entry,
-                EventSchedule = schedule,
-                StartsAt = startsAt,
-                EndsAt = endsAt,
-                OccurrenceDate = DateOnly.FromDateTime(request.StartsAtLocal),
-                OccurrenceKey = "single",
-                OccurrenceStatus = "generated",
-                GenerationSource = "immediate",
-                ReflectionStatus = "reflected",
-                ReflectedAt = now,
-                SourceVersion = 1,
-                ReflectedVersion = 1
-            });
-        }
-
-        context.Events.Add(entry);
-        await context.SaveChangesAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return new OneTimeEventRegistrationResult(entry.Id, conflicts);
+        return new ResolvedEvent(calendar, title,
+            string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim(), zone, startsAt, endsAt);
     }
 
-    public async Task<IReadOnlyList<EventSchedule>> GetAllAsync(CancellationToken cancellationToken = default) =>
-        await context.EventSchedules.AsNoTracking()
-            .Where(schedule => schedule.RecurrenceRuleId == null && schedule.Event.UserCalendarId != null)
-            .Include(schedule => schedule.Event).ThenInclude(entry => entry.UserCalendar!).ThenInclude(calendar => calendar.User)
-            .OrderByDescending(schedule => schedule.EventId).ToListAsync(cancellationToken);
-
     private async Task<IReadOnlyList<EventConflict>> FindConflictsAsync(
-        long userId, DateTimeOffset startsAt, DateTimeOffset endsAt, TimeZoneInfo zone, CancellationToken cancellationToken) {
+        long userId, DateTimeOffset startsAt, DateTimeOffset endsAt, TimeZoneInfo zone, long excludedEventId, CancellationToken cancellationToken) {
         // 一回限りの予定は定義から調べ、1年の生成範囲外でも重複を検出する。
         var singles = await context.EventSchedules.AsNoTracking().Where(schedule =>
-                schedule.RecurrenceRuleId == null && schedule.Event.Status == "active" &&
+                schedule.RecurrenceRuleId == null && schedule.EventId != excludedEventId && schedule.Event.Status == "active" &&
                 schedule.Event.UserCalendar != null && schedule.Event.UserCalendar.UserId == userId &&
                 schedule.Event.UserCalendar.IsActive && schedule.StartsAt < endsAt && schedule.EndsAt > startsAt)
             .Select(schedule => new EventConflict(schedule.EventId, schedule.Event.Title, schedule.Event.UserCalendar!.Name,
                 schedule.StartsAt, schedule.EndsAt, schedule.Event.Priority)).ToListAsync(cancellationToken);
         var recurring = await context.EventOccurrences.AsNoTracking().Where(occurrence =>
-                occurrence.EventSchedule.RecurrenceRuleId != null && occurrence.Event.Status == "active" &&
+                occurrence.EventSchedule.RecurrenceRuleId != null && occurrence.EventId != excludedEventId && occurrence.Event.Status == "active" &&
                 occurrence.OccurrenceStatus == "generated" && occurrence.ReflectionStatus == "reflected" &&
                 occurrence.Event.UserCalendar != null && occurrence.Event.UserCalendar.UserId == userId &&
                 occurrence.Event.UserCalendar.IsActive && occurrence.StartsAt < endsAt && occurrence.EndsAt > startsAt)
