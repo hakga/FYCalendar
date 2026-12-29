@@ -1,6 +1,6 @@
 # FYCalendar のテスト
 
-対象は .NET 8 / EF Core 8.0.11。テスト基盤と既存機能のスモークテストを用意しています。
+対象は .NET 10 / EF Core 10.0.16。テスト基盤と既存機能のスモークテストを用意しています。
 繰り返し展開など未実装の機能のテストは、各機能の実装と一緒に追加します。
 
 ## 構成
@@ -14,7 +14,7 @@
 | `tests/Support` | 両テストプロジェクトで共有するDB・アプリ起動処理 |
 
 テストフレームワークはxUnit、`App.Tests`のアサーションはFluentAssertionsです。
-EF Coreのパッケージ版は既存のAppと8.0.11で統一しています。
+EF Coreのパッケージ版は既存のAppと10.0.16で統一しています。
 
 ## 命名
 
@@ -54,7 +54,7 @@ Playwrightの初回準備（PowerShell 7の`pwsh`を使用）:
 
 ```powershell
 dotnet build App.E2ETests/App.E2ETests.csproj
-pwsh App.E2ETests/bin/Debug/net8.0/playwright.ps1 install chromium
+pwsh App.E2ETests/bin/Debug/net10.0/playwright.ps1 install chromium
 dotnet test App.E2ETests/App.E2ETests.csproj
 ```
 
