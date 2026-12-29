@@ -19,8 +19,8 @@
 
 **Depended on by (2)** — projects that reference this one:
 
-- [C:\Users\user\source\repos\hakga\FYCalendar\App.E2ETests\App.E2ETests.csproj](../projects/App.E2ETests.md)
-- [C:\Users\user\source\repos\hakga\FYCalendar\App.Tests\App.Tests.csproj](../projects/App.Tests.md)
+- [App.E2ETests\App.E2ETests.csproj](../projects/App.E2ETests.md)
+- [App.Tests\App.Tests.csproj](../projects/App.Tests.md)
 
 ## Dependency Graph
 

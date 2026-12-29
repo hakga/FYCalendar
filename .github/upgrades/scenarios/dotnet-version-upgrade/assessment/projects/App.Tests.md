@@ -19,7 +19,7 @@
 
 **Depends on (1)** — projects this one references:
 
-- [C:\Users\user\source\repos\hakga\FYCalendar\App\App.csproj](../projects/App.md)
+- [App\App.csproj](../projects/App.md)
 
 ## Dependency Graph
 
