@@ -48,7 +48,7 @@ public sealed class EventPageTests(BrowserFixture fixture) : IAsyncLifetime {
         var entry = await database.Events.SingleAsync();
         await Expect(page.Locator("tbody tr").Locator("th, td")).ToHaveTextAsync(new[] {
             entry.Id.ToString(), "所有者", "個人の予定", "面談", start.ToString("yyyy/MM/dd HH:mm"),
-            start.AddMinutes(1).ToString("yyyy/MM/dd HH:mm"), "Asia/Tokyo", "50"
+            start.AddMinutes(1).ToString("yyyy/MM/dd HH:mm"), "Asia/Tokyo", "50", "有効", "変更 取消"
         });
         var occurrence = await database.EventOccurrences.SingleAsync();
         Assert.Equal(TimeSpan.FromMinutes(1), occurrence.EndsAt - occurrence.StartsAt);

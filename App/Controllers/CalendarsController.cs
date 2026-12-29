@@ -1,3 +1,4 @@
+using App.Data.Entities;
 using App.Domain.Exceptions;
 using App.Domain.Models;
 using App.Domain.Services;
@@ -122,7 +123,7 @@ public sealed class CalendarsController : Controller {
             return new EventListItemViewModel(schedule.EventId, schedule.Event.Title, schedule.Event.Description,
                 schedule.Event.UserCalendar!.User.Name, schedule.Event.UserCalendar.Name,
                 TimeZoneInfo.ConvertTime(schedule.StartsAt, zone), TimeZoneInfo.ConvertTime(schedule.EndsAt, zone),
-                schedule.TimeZoneId, schedule.Event.Priority);
+                schedule.TimeZoneId, schedule.Event.Priority, schedule.Event.Status);
         }).ToList();
         return View(model);
     }
@@ -155,6 +156,96 @@ public sealed class CalendarsController : Controller {
         return View(model);
     }
 
+    [HttpGet]
+    public async Task<IActionResult> EditEvent(long id, CancellationToken cancellationToken) {
+        var schedule = await _oneTimeEventService.FindAsync(id, cancellationToken);
+        if (schedule is null) return NotFound();
+        if (schedule.Event.Status != "active") {
+            TempData["SuccessMessage"] = "この予定は変更できない状態です。状態を一覧で確認してください。";
+            return RedirectToAction(nameof(Events));
+        }
+        // 入力値は現在選択されているカレンダーのタイムゾーンに合わせる。
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(schedule.Event.UserCalendar!.TimeZoneId);
+        var model = new EditEventViewModel {
+            Id = id, DataVersion = schedule.Event.DataVersion,
+            UserCalendarId = schedule.Event.UserCalendarId, Title = schedule.Event.Title,
+            Description = schedule.Event.Description,
+            StartsAtLocal = TimeZoneInfo.ConvertTime(schedule.StartsAt, zone).DateTime,
+            EndsAtLocal = TimeZoneInfo.ConvertTime(schedule.EndsAt, zone).DateTime
+        };
+        await PopulateEventOptionsAsync(model, cancellationToken, schedule.Event.UserCalendar.UserId);
+        return View(model);
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> EditEvent(long id, EditEventViewModel model, CancellationToken cancellationToken) {
+        var schedule = await _oneTimeEventService.FindAsync(id, cancellationToken);
+        if (schedule is null) return NotFound();
+        model.Id = id;
+        if (ModelState.IsValid) {
+            try {
+                var result = await _oneTimeEventService.UpdateAsync(id, model.DataVersion, new OneTimeEventRequest(
+                    model.UserCalendarId!.Value, model.Title, model.StartsAtLocal!.Value,
+                    model.EndsAtLocal, model.Description), model.ConfirmOverlap, cancellationToken);
+                if (!result.RequiresConfirmation) {
+                    TempData["SuccessMessage"] = $"「{model.Title}」を変更しました。";
+                    return RedirectToAction(nameof(Events));
+                }
+                model.Conflicts = result.Conflicts;
+            } catch (EventValidationException exception) {
+                ModelState.AddModelError(exception.FieldName, exception.Message);
+            } catch (EventConcurrencyException exception) {
+                ModelState.AddModelError(string.Empty, exception.Message);
+                model.HasConcurrencyConflict = true;
+            } catch (EventNotFoundException) {
+                return NotFound();
+            }
+        }
+        await PopulateEventOptionsAsync(model, cancellationToken, schedule.Event.UserCalendar!.UserId);
+        return View(model);
+    }
+
+    [HttpGet]
+    public async Task<IActionResult> CancelEvent(long id, CancellationToken cancellationToken) {
+        var schedule = await _oneTimeEventService.FindAsync(id, cancellationToken);
+        return schedule is null ? NotFound() : View(CreateCancelModel(schedule));
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> CancelEvent(long id, CancelEventViewModel model, CancellationToken cancellationToken) {
+        var schedule = await _oneTimeEventService.FindAsync(id, cancellationToken);
+        if (schedule is null) return NotFound();
+        if (ModelState.IsValid) {
+            try {
+                var cancelled = await _oneTimeEventService.CancelAsync(id, model.DataVersion, cancellationToken);
+                TempData["SuccessMessage"] = cancelled ? $"「{schedule.Event.Title}」を取り消しました。" : "この予定は既に取消済みです。";
+                return RedirectToAction(nameof(Events));
+            } catch (EventConcurrencyException exception) {
+                ModelState.AddModelError(string.Empty, exception.Message);
+                model.HasConcurrencyConflict = true;
+            } catch (EventNotFoundException) {
+                return NotFound();
+            }
+        }
+        var result = CreateCancelModel(schedule);
+        result.DataVersion = model.DataVersion;
+        result.HasConcurrencyConflict = model.HasConcurrencyConflict;
+        return View(result);
+    }
+
+    private static CancelEventViewModel CreateCancelModel(EventSchedule schedule) {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(schedule.TimeZoneId);
+        return new CancelEventViewModel {
+            Id = schedule.EventId, DataVersion = schedule.Event.DataVersion,
+            Title = schedule.Event.Title, UserName = schedule.Event.UserCalendar!.User.Name,
+            CalendarName = schedule.Event.UserCalendar.Name, TimeZoneId = schedule.TimeZoneId,
+            StartsAt = TimeZoneInfo.ConvertTime(schedule.StartsAt, zone),
+            EndsAt = TimeZoneInfo.ConvertTime(schedule.EndsAt, zone), IsCancelled = schedule.Event.Status == "cancelled"
+        };
+    }
+
     private async Task PopulateTeamCalendarOptionsAsync(CreateTeamCalendarViewModel model, CancellationToken cancellationToken) {
         var teams = await _teamService.GetAllAsync(cancellationToken);
         model.TeamOptions = teams.Select(team => new SelectListItem(
@@ -164,9 +255,10 @@ public sealed class CalendarsController : Controller {
         model.NameOptions = calendars.Select(calendar => calendar.Name).Distinct(StringComparer.Ordinal).ToList();
     }
 
-    private async Task PopulateEventOptionsAsync(CreateEventViewModel model, CancellationToken cancellationToken) {
+    private async Task PopulateEventOptionsAsync(EventInputViewModel model, CancellationToken cancellationToken, long? userId = null) {
         var calendars = await _userCalendarService.GetAllAsync(cancellationToken);
-        model.CalendarOptions = calendars.Where(calendar => calendar.IsActive && calendar.CalendarType == "schedule")
+        model.CalendarOptions = calendars.Where(calendar => calendar.IsActive && calendar.CalendarType == "schedule" &&
+                (userId is null || calendar.UserId == userId))
             .Select(calendar => new SelectListItem(
                 $"{calendar.Name}（{calendar.User.Name} / ID: {calendar.Id} / {calendar.TimeZoneId}）", calendar.Id.ToString())).ToList();
     }
